@@ -9,6 +9,7 @@
 		variant = 'default',
 		normalize = (raw: string) => raw.trim().replace(/^#/, '').toLowerCase(),
 		prefix = '#',
+		hint = 'Separate channel names with a comma',
 		onchange
 	}: {
 		tags?: string[];
@@ -21,6 +22,9 @@
 		normalize?: (raw: string) => string;
 		/** Shown before each chip in the 'accent' variant. */
 		prefix?: string;
+		/** Help line shown below the box in the 'default' variant. The default
+		 *  suits Slack channel names. */
+		hint?: string;
 		onchange?: (tags: string[]) => void;
 	} = $props();
 
@@ -109,5 +113,5 @@
 	/>
 </div>
 {#if variant === 'default'}
-	<span class="mt-1 block text-xs text-surface-500">Separate channel names with a comma</span>
+	<span class="mt-1 block text-xs text-surface-500">{hint}</span>
 {/if}

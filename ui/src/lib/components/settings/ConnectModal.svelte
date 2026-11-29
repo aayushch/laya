@@ -477,6 +477,7 @@
 							<TagInput
 								bind:tags={trelloBoards}
 								normalize={keepBoardCase}
+								hint="Separate boards with a comma"
 								placeholder="e.g., https://trello.com/b/AbCd1234/board-name"
 							/>
 							<p class={helpClass}>Paste a board URL or ID. Only these boards will be monitored.</p>

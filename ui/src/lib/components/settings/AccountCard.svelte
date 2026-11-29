@@ -97,6 +97,9 @@
 	let editingMonitored = $state(false);
 	let draftMonitored = $state<string[]>([]);
 	let savingMonitored = $state(false);
+	// The engine's message from the last failed save, shown under the Save
+	// button. For example, Trello rejects an entry that is not a board URL or ID.
+	let monitoredError = $state<string | null>(null);
 
 	$effect(() => {
 		if (!monitored) return;
@@ -108,18 +111,21 @@
 
 	function startEditMonitored() {
 		draftMonitored = [...monitoredItems];
+		monitoredError = null;
 		editingMonitored = true;
 	}
 
 	async function saveMonitored() {
 		if (!monitored || draftMonitored.length === 0) return;
 		savingMonitored = true;
+		monitoredError = null;
 		try {
 			const items = await monitored.save(conn.connection_id, draftMonitored);
 			monitoredItems = items || draftMonitored;
 			editingMonitored = false;
-		} catch {
-			// Edit mode stays open with the draft, so the user can retry.
+		} catch (e) {
+			// Edit mode stays open with the draft, so the user can fix it and retry.
+			monitoredError = e instanceof Error ? e.message : 'Could not save';
 		} finally {
 			savingMonitored = false;
 		}
@@ -283,6 +289,16 @@
 					</button>
 					<span class="text-integ-small text-integ-t4">{monitored.note}</span>
 				</div>
+				{#if monitoredError}
+					<div
+						class="select-text rounded-[7px] px-3 py-2 text-integ-small [overflow-wrap:anywhere]"
+						style:background={statusTint('error', 0.1)}
+						style:color={STATUS_STYLE.error.fg}
+						role="alert"
+					>
+						{monitoredError}
+					</div>
+				{/if}
 			{:else}
 				<div class="flex flex-wrap gap-1.5">
 					{#each monitoredItems as item (item)}

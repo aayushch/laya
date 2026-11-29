@@ -278,11 +278,10 @@
     }
   },
   "settings": {
-    "executionOrder": "v1",
-    "executionTimeout": 110
+    "executionOrder": "v1"
   },
   "active": false,
   "meta": {
-    "laya_version": "2026.11.29"
+    "laya_version": "2026.11.30"
   }
 }
