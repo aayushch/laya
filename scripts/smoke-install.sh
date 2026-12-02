@@ -14,6 +14,7 @@
 #                       ranges resolves requirements*.txt, the app's path when a
 #                       lock cannot be used on a machine
 #   --ml                also install the ML packages and embed with the default model
+#   --ocr               also install the OCR packages and verify they are importable
 #   --no-tests          skip the engine test suite
 #   --keep              keep the venv and print its path
 
@@ -26,6 +27,7 @@ PY_VERSION="3.12"
 INSTALLER="uv"
 SOURCE="lock"
 WITH_ML=0
+WITH_OCR=0
 RUN_TESTS=1
 KEEP=0
 
@@ -35,6 +37,7 @@ while [ $# -gt 0 ]; do
         --installer) INSTALLER="$2"; shift 2 ;;
         --source) SOURCE="$2"; shift 2 ;;
         --ml) WITH_ML=1; shift ;;
+        --ocr) WITH_OCR=1; shift ;;
         --no-tests) RUN_TESTS=0; shift ;;
         --keep) KEEP=1; shift ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -123,9 +126,9 @@ PY
 cd "$ENGINE"
 
 if [ "$SOURCE" = lock ]; then
-    CORE=requirements.lock; ML=requirements-ml.lock
+    CORE=requirements.lock; ML=requirements-ml.lock; OCR=requirements-ocr.lock
 else
-    CORE=requirements.txt; ML=requirements-ml.txt
+    CORE=requirements.txt; ML=requirements-ml.txt; OCR=requirements-ocr.txt
 fi
 
 echo "── Installing core packages ──"
@@ -153,6 +156,29 @@ if [ "$WITH_ML" = 1 ]; then
     fi
     echo "── Embedding with the default model ──"
     "$PY" "$REPO_ROOT/scripts/check-embedding.py" nomic
+fi
+
+if [ "$WITH_OCR" = 1 ]; then
+    echo "── Installing OCR packages ──"
+    install "$OCR"
+    if [ "$SOURCE" = lock ]; then
+        verify_pins requirements-ocr.lock
+        # The OCR install must leave the core set as the core lock pins it.
+        verify_pins requirements.lock
+    fi
+    echo "── Verifying OCR package metadata ──"
+    "$PY" - <<'PY'
+import importlib.metadata as metadata
+for pkg in ("rapidocr", "pypdfium2", "cv2"):
+    try:
+        # cv2 is part of the opencv-python-headless distribution
+        dist = "opencv-python-headless" if pkg == "cv2" else pkg
+        ver = metadata.version(dist)
+        print(f"  {dist} {ver}")
+    except metadata.PackageNotFoundError:
+        print(f"  {dist}: not found", flush=True)
+        raise SystemExit(1)
+PY
 fi
 
 if [ "$RUN_TESTS" = 1 ]; then
