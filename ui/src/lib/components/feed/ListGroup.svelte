@@ -10,6 +10,7 @@
 	import { reducedMotion } from '$lib/stores/reducedMotion';
 	import { portal } from '$lib/actions/portal';
 	import ListRow from './ListRow.svelte';
+	import StatusDot from './StatusDot.svelte';
 	import { platformDotColor, PRIORITY_LABELS, PRIORITY_COLORS } from '$lib/utils/cardVisuals';
 	import { timeAgo } from '$lib/utils/datetime';
 
@@ -180,6 +181,14 @@
 			: dominantStatus
 	);
 
+	// Text shown next to the status glyph. The wording matches the status column in
+	// ListRow.svelte, so a group and its child cards use the same words.
+	const statusLabel: Record<string, string> = {
+		pending: 'Processing', ready: 'Ready',
+		agent_running: 'Running', awaiting_input: 'Input', done: 'Done',
+		failed: 'Failed', dismissed: 'Dismissed', archived: 'Archived'
+	};
+
 	const statusDisplayLabel: Record<string, string> = {
 		pending: 'processing', ready: 'ready',
 		agent_running: 'running', awaiting_input: 'needs input', done: 'done',
@@ -194,6 +203,11 @@
 		return [...counts.entries()]
 			.map(([status, count]) => `${count} ${statusDisplayLabel[status] ?? status}`)
 			.join(', ');
+	});
+
+	const cardCountText = $derived.by(() => {
+		if (group.unread_count > 0) return `${group.card_count} cards · ${group.unread_count} new`;
+		return `${group.card_count} cards`;
 	});
 
 
@@ -392,18 +406,19 @@
 			{/if}
 		</span>
 
-		<!-- Card count — aligned with ListRow status column (w-[70px]) -->
-		<div class="w-[70px] shrink-0 flex items-center ml-2">
-			<button
-				class="rounded-full bg-laya-orange/10 px-2 py-0.5 text-laya-micro font-semibold text-laya-orange hover:bg-laya-orange/20 transition-colors whitespace-nowrap"
-				title="Show all cards"
-				onclick={(e) => { e.stopPropagation(); expanded = !expanded; }}
-				onmouseenter={(e) => showTooltip(e.currentTarget, statusSummaryTooltip)}
-				onmouseleave={hideTooltip}
-			>
-				{group.card_count}{#if group.unread_count > 0}<span class="col-new-count"> · {group.unread_count} new</span>{/if}
-			</button>
-		</div>
+		<!-- Group status. The width, margin, gap, glyph size and text style are the same as
+		     the status column in ListRow.svelte, so the group's status lines up with the
+		     statuses of its child cards. Hovering shows the card count and how many cards
+		     have each status. -->
+		<span
+			class="w-[70px] shrink-0 flex items-center gap-1 ml-2 {dominantStatus === 'awaiting_input' ? 'status-glow-violet' : ''}"
+			onmouseenter={(e) => showTooltip(e.currentTarget, `${cardCountText}\n${statusSummaryTooltip}`)}
+			onmouseleave={hideTooltip}
+		>
+			<StatusDot status={dominantStatus} size="md" />
+			<span class="text-laya-secondary text-surface-500 whitespace-nowrap truncate">{statusLabel[dominantStatus] ?? dominantStatus}</span>
+			<span class="sr-only">{cardCountText}, {statusSummaryTooltip}</span>
+		</span>
 
 		<!-- Actions column — fixed layout mirrors ListRow: [menu 64px] [workspace 24px].
 		     The workspace slot always reserves its width so the menu never shifts, and both
@@ -552,7 +567,7 @@
 	<span
 		use:portal
 		class="pointer-events-none fixed z-[100] rounded-md border border-transparent glass-tooltip px-2 py-1 text-laya-micro font-medium"
-		style="top: {fixedTooltip.top}px; left: {fixedTooltip.left}px;{fixedTooltip.maxWidth ? ` max-width: ${fixedTooltip.maxWidth}px; white-space: normal;` : ' white-space: nowrap;'}"
+		style="top: {fixedTooltip.top}px; left: {fixedTooltip.left}px;{fixedTooltip.maxWidth ? ` max-width: ${fixedTooltip.maxWidth}px; white-space: normal;` : ' white-space: pre;'}"
 	>
 		{fixedTooltip.text}
 	</span>
