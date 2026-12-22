@@ -1,0 +1,16 @@
+# Laya Engine — OCR dependencies (optional)
+#
+# These provide local OCR for scanned PDFs in the Corpus feature.
+# They are installed into the same venv as the core dependencies but
+# are entirely optional: if they fail to install, Laya still works and
+# scanned PDFs are rejected with NoExtractableText as before.
+#
+# opencv-python-headless wheel availability varies across platforms;
+# see the EXPECTED_UNAVAILABLE list in scripts/check-locks.sh.
+#
+# This file is the hand-edited input. Installs use requirements-ocr.lock;
+# regenerate it with scripts/lock-deps.sh after editing this file.
+
+rapidocr>=3.10.0,<4
+pypdfium2>=5.0.0,<6
+opencv-python-headless>=4.11.0,<4.13

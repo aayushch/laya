@@ -19,6 +19,9 @@ export interface EnvStatus {
 	n8n_installed: boolean;
 	/** The n8n upgrade (or the recovery of an interrupted one) runs on this launch. */
 	n8n_upgrade_needed: boolean;
+	/** Non-null when a production bundle declares optional sets that are missing
+	 *  from the bundle (packaging error). Null in dev builds and intact bundles. */
+	bundle_error: string | null;
 }
 
 export interface SetupStep {
@@ -42,6 +45,11 @@ export const setupSteps = writable<SetupStep[]>([
 
 /** Error message if setup fails. */
 export const setupError = writable<string | null>(null);
+
+/** Non-null when a production bundle-integrity error was detected.
+ *  Non-fatal: core functionality still starts, but a declared optional
+ *  dependency set is missing from the bundle (packaging error). */
+export const bundleWarning = writable<string | null>(null);
 
 /** Whether setup has completed successfully. */
 export const setupComplete = writable<boolean>(false);
@@ -67,6 +75,10 @@ export async function checkEnvironment(): Promise<EnvStatus | null> {
 	try {
 		const { invoke } = await import('@tauri-apps/api/core');
 		const status = await invoke<EnvStatus>('check_environment');
+
+		if (status.bundle_error) {
+			bundleWarning.set(status.bundle_error);
+		}
 
 		needsSetup.set(environmentNeedsSetup(status));
 

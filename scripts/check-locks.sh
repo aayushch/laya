@@ -49,7 +49,7 @@ PYTHONS=(3.10 3.11 3.12 3.13 3.14)
 
 # Combinations for which no installable wheel set exists, as "lock:label:python"
 # (python may be "*"). On these the app's setup falls back to resolving the
-# requirements file, and the optional ML install may be skipped.
+# requirements file, and the optional ML/OCR install may be skipped.
 #   - onnxruntime publishes Python 3.14 wheels only for macOS 14+ on Apple
 #     Silicon, and none for Intel macOS.
 #   - torch publishes its Python 3.14 wheel for macOS 14+ only.
@@ -118,13 +118,14 @@ cell() {
     CELL="$text"
 }
 
-printf '%-16s %-7s %-26s %s\n' "target" "python" "core" "ml"
+printf '%-16s %-7s %-26s %-26s %s\n' "target" "python" "core" "ml" "ocr"
 for target in "${TARGETS[@]}"; do
     IFS='|' read -r label plat macos <<<"$target"
     for py in "${PYTHONS[@]}"; do
         cell core requirements.lock "$label" "$plat" "$macos" "$py"; core="$CELL"
         cell ml requirements-ml.lock "$label" "$plat" "$macos" "$py"; ml="$CELL"
-        printf '%-16s %-7s %-26s %s\n' "$label" "$py" "$core" "$ml"
+        cell ocr requirements-ocr.lock "$label" "$plat" "$macos" "$py"; ocr="$CELL"
+        printf '%-16s %-7s %-26s %-26s %s\n' "$label" "$py" "$core" "$ml" "$ocr"
     done
 done
 
@@ -134,4 +135,4 @@ if [ "$failures" -gt 0 ]; then
     exit 1
 fi
 echo ""
-echo "Both lock files install on every supported target."
+echo "All three lock files install on every supported target."

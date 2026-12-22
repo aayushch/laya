@@ -60,10 +60,17 @@ echo "── Locking core dependencies ──"
 echo "── Locking ML dependencies ──"
 "$UV" pip compile requirements-ml.txt -c requirements.lock "${COMPILE_ARGS[@]}" -o requirements-ml.lock "$@"
 
+# The OCR lock is constrained by the core lock so packages present in both
+# get the same version. The OCR install runs after the core install into the
+# same venv and must not change what the core install put there.
+echo "── Locking OCR dependencies ──"
+"$UV" pip compile requirements-ocr.txt -c requirements.lock "${COMPILE_ARGS[@]}" -o requirements-ocr.lock "$@"
+
 # The dev lock is the core set plus the test tools, for scripts/setup-dev.sh and CI.
 echo "── Locking dev dependencies ──"
 "$UV" pip compile requirements-dev.txt -c requirements.lock "${COMPILE_ARGS[@]}" -o requirements-dev.lock "$@"
 
 echo "  requirements.lock:     $(grep -cE '^[A-Za-z0-9_.-]+==' requirements.lock) packages"
 echo "  requirements-ml.lock:  $(grep -cE '^[A-Za-z0-9_.-]+==' requirements-ml.lock) packages"
+echo "  requirements-ocr.lock: $(grep -cE '^[A-Za-z0-9_.-]+==' requirements-ocr.lock) packages"
 echo "  requirements-dev.lock: $(grep -cE '^[A-Za-z0-9_.-]+==' requirements-dev.lock) packages"

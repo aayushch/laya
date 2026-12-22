@@ -108,6 +108,11 @@ fn requirements_ml_path() -> PathBuf {
     engine_source_dir().join("requirements-ml.txt")
 }
 
+/// Path to the optional OCR requirements (rapidocr, pypdfium2, opencv-python-headless).
+fn requirements_ocr_path() -> PathBuf {
+    engine_source_dir().join("requirements-ocr.txt")
+}
+
 /// Path to the bundled lock for the core requirements: every package,
 /// including transitive ones, pinned to an exact version with hashes.
 fn requirements_lock_path() -> PathBuf {
@@ -119,9 +124,9 @@ fn requirements_ml_lock_path() -> PathBuf {
     engine_source_dir().join("requirements-ml.lock")
 }
 
-/// Path to the requirements hash file (used to detect when deps need updating).
-fn deps_hash_path() -> PathBuf {
-    laya_home().join(".deps_hash")
+/// Path to the bundled lock for the optional OCR requirements.
+fn requirements_ocr_lock_path() -> PathBuf {
+    engine_source_dir().join("requirements-ocr.lock")
 }
 
 // ── Environment status ──────────────────────────────────────────────────
@@ -146,6 +151,9 @@ pub struct EnvStatus {
     /// interrupted one (see `n8n_upgrade::upgrade_pending`). The splash
     /// screen runs setup when it is true.
     pub n8n_upgrade_needed: bool,
+    /// Bundle integrity error (production only). None when all declared optional
+    /// sets are present, or in dev builds where no manifest is bundled.
+    pub bundle_error: Option<String>,
 }
 
 /// Check the full environment status.
@@ -161,6 +169,7 @@ pub fn check_environment() -> EnvStatus {
     let node_found = crate::n8n_upgrade::active_runtime().is_some();
     let n8n_installed = crate::n8n::is_n8n_installed();
     let n8n_upgrade_needed = crate::n8n_upgrade::upgrade_pending();
+    let bundle_error = check_bundle_integrity();
 
     EnvStatus {
         python_path,
@@ -171,6 +180,7 @@ pub fn check_environment() -> EnvStatus {
         node_found,
         n8n_installed,
         n8n_upgrade_needed,
+        bundle_error,
     }
 }
 
@@ -529,7 +539,7 @@ pub fn create_venv(python: &PathBuf) -> Result<(), String> {
             )
         })?;
     }
-    let _ = std::fs::remove_file(deps_hash_path());
+    clear_all_hashes_in(&laya_home());
 
     // Try uv venv first — it's near-instant (no pip/setuptools bootstrap).
     if let Some(uv) = find_uv() {
@@ -595,33 +605,335 @@ fn deps_fingerprint(core: &Path, optional: &[PathBuf]) -> Option<String> {
     Some(simple_hash(&combined))
 }
 
-fn bundled_deps_fingerprint() -> Option<String> {
+/// Fingerprint for the core requirements set.
+/// Returns None if requirements.txt is unreadable (missing bundle).
+fn core_deps_fingerprint() -> Option<String> {
+    deps_fingerprint(&requirements_path(), &[requirements_lock_path()])
+}
+
+/// Fingerprint for the optional ML requirements set, including the core lock
+/// so a core relock (which also updates the ML lock via -c) invalidates this.
+/// Returns None when requirements-ml.txt is absent (ML is not bundled).
+fn ml_deps_fingerprint() -> Option<String> {
     deps_fingerprint(
-        &requirements_path(),
-        &[
-            requirements_ml_path(),
-            requirements_lock_path(),
-            requirements_ml_lock_path(),
-        ],
+        &requirements_ml_path(),
+        &[requirements_ml_lock_path(), requirements_lock_path()],
     )
 }
 
-/// Check if installed deps match the bundled requirements and lock files (by hash).
-fn deps_up_to_date() -> bool {
-    let Some(current_hash) = bundled_deps_fingerprint() else {
-        return false;
-    };
-    match std::fs::read_to_string(deps_hash_path()) {
-        Ok(stored) => stored.trim() == current_hash,
-        Err(_) => false,
+/// Fingerprint for the optional OCR requirements set, including the core lock
+/// so a core relock invalidates this alongside core and ML.
+/// Returns None when requirements-ocr.txt is absent (OCR is not bundled).
+fn ocr_deps_fingerprint() -> Option<String> {
+    deps_fingerprint(
+        &requirements_ocr_path(),
+        &[requirements_ocr_lock_path(), requirements_lock_path()],
+    )
+}
+
+/// True if the stored hash at `path` matches `expected`.
+fn hash_matches(path: &Path, expected: &str) -> bool {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim() == expected)
+        .unwrap_or(false)
+}
+
+// ── Optional dependency failure tracking ────────────────────────────────
+//
+// Two marker files per optional set, written under `~/.laya/`:
+//
+//   .deps_hash_{ml,ocr}_unsupported  — deterministic platform incompatibility.
+//       Content: <fingerprint>
+//       Suppresses install attempts until the requirements fingerprint changes.
+//       Reset by venv rebuild or a successful install.
+//
+//   .deps_hash_{ml,ocr}_failed  — transient failure after MAX retries.
+//       Content: <fingerprint> <unix_timestamp_secs>
+//       Suppresses for RETRY_COOLDOWN_SECS.  After the cooldown the set is
+//       retried, allowing recovery when a temporary problem resolves (network
+//       outage, disk pressure, etc.).  Cleared by a successful install.
+//
+//   .deps_hash_{ml,ocr}_retries  — in-progress transient retry counter.
+//       Content: <fingerprint> <count>
+//       Fingerprint mismatch (requirements changed) resets count to zero.
+
+/// Consecutive transient failures before writing the cooldown marker.
+const MAX_OPTIONAL_RETRIES: u32 = 3;
+
+/// How long the transient-failure cooldown suppresses install retries.
+/// After this window the set is retried once more, allowing recovery.
+const RETRY_COOLDOWN_SECS: u64 = 24 * 3600;
+
+/// True when the installer output explicitly states that no pre-built wheel
+/// exists for this OS/Python combination.  Errors NOT matched here (network
+/// timeouts, disk errors, solver ambiguities) are treated as transient.
+///
+/// Only explicit wheel-compatibility phrases are matched; broad messages such
+/// as "no solution found" are intentionally excluded because they can also
+/// arise from temporary network or resolver issues.
+fn is_unsupported_platform_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("doesn't have a matching wheel")
+        || lower.contains("does not have a matching wheel")
+}
+
+/// Read the retry count stored for `fp` in `counter_path`.
+/// Returns 0 when the file is absent or its fingerprint does not match.
+fn read_retry_count(counter_path: &Path, fp: &str) -> u32 {
+    let content = std::fs::read_to_string(counter_path).unwrap_or_default();
+    if let Some((stored_fp, n)) = content.trim().split_once(' ') {
+        if stored_fp == fp {
+            return n.parse().unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn increment_retry_count_for(counter_path: &Path, fp: &str) -> u32 {
+    let count = read_retry_count(counter_path, fp) + 1;
+    let _ = std::fs::write(counter_path, format!("{fp} {count}"));
+    count
+}
+
+/// Read the timestamp from a cooldown marker file.  Returns `None` when the
+/// file is absent, unreadable, or stores a different fingerprint.
+fn read_failed_timestamp(failed_path: &Path, fp: &str) -> Option<u64> {
+    let content = std::fs::read_to_string(failed_path).ok()?;
+    let (stored_fp, ts_str) = content.trim().split_once(' ')?;
+    if stored_fp != fp {
+        return None;
+    }
+    ts_str.parse().ok()
+}
+
+fn now_secs() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Whether an optional set is current, evaluated at `now` seconds since UNIX epoch.
+/// Separated from `optional_set_current` so tests can inject an arbitrary clock.
+fn optional_set_current_at(
+    fp: &str,
+    success_path: &Path,
+    unsupported_path: &Path,
+    failed_path: &Path,
+    now: u64,
+) -> bool {
+    // Successfully installed with these requirements.
+    if hash_matches(success_path, fp) {
+        return true;
+    }
+    // Deterministic platform incompatibility — suppress until requirements change.
+    if hash_matches(unsupported_path, fp) {
+        return true;
+    }
+    // Transient failure that exhausted retries — suppress during cooldown window.
+    if let Some(ts) = read_failed_timestamp(failed_path, fp) {
+        if now.saturating_sub(ts) < RETRY_COOLDOWN_SECS {
+            return true;
+        }
+        // Cooldown expired: retry allowed; return false to trigger install.
+    }
+    false
+}
+
+/// Whether an optional dependency set is current for startup purposes.
+///
+/// Returns false when the set has never been attempted, when requirements
+/// changed, or when a transient-failure cooldown has expired.
+fn optional_set_current(
+    fp: &str,
+    success_path: &Path,
+    unsupported_path: &Path,
+    failed_path: &Path,
+) -> bool {
+    optional_set_current_at(fp, success_path, unsupported_path, failed_path, now_secs())
+}
+
+/// Persist the outcome of a failed optional dep install.
+///
+/// `is_unsupported`: installer reported no wheel for this platform.
+///   → Write `unsupported_name` with the fingerprint; suppresses until
+///     requirements change.
+///
+/// Otherwise (transient): increment `retries_name` counter.  Below
+/// `MAX_OPTIONAL_RETRIES` no marker is written and the set retries on the
+/// next launch.  On exhaustion `failed_name` is written with the fingerprint
+/// and a timestamp; the cooldown then suppresses retries for `RETRY_COOLDOWN_SECS`
+/// before allowing one more attempt.
+fn handle_optional_failure_in(
+    home: &Path,
+    fp: &str,
+    is_unsupported: bool,
+    unsupported_name: &str,
+    failed_name: &str,
+    retries_name: &str,
+) {
+    if is_unsupported {
+        let _ = std::fs::write(home.join(unsupported_name), fp);
+        // Clear transient state for this set.
+        let _ = std::fs::remove_file(home.join(failed_name));
+        let _ = std::fs::remove_file(home.join(retries_name));
+        return;
+    }
+    let counter_path = home.join(retries_name);
+    let count = increment_retry_count_for(&counter_path, fp);
+    if count >= MAX_OPTIONAL_RETRIES {
+        let ts = now_secs();
+        let _ = std::fs::write(home.join(failed_name), format!("{fp} {ts}"));
+        let _ = std::fs::remove_file(&counter_path);
+    }
+    // Below threshold: no marker written — retried on the next launch.
+}
+
+/// Remove all dependency hash, failure-marker, and retry-counter files.
+/// Called by `create_venv()` so a rebuilt venv starts with a clean slate.
+/// (Venv rebuilds happen when the managed Python version changes, so the
+/// environment fingerprint effectively resets.)
+fn clear_all_hashes_in(home: &Path) {
+    for name in [
+        ".deps_hash",
+        ".deps_hash_ml",
+        ".deps_hash_ocr",
+        ".deps_hash_ml_unsupported",
+        ".deps_hash_ocr_unsupported",
+        ".deps_hash_ml_failed",
+        ".deps_hash_ocr_failed",
+        ".deps_hash_ml_retries",
+        ".deps_hash_ocr_retries",
+    ] {
+        let _ = std::fs::remove_file(home.join(name));
     }
 }
 
-/// Save the current requirements hash after successful install.
-fn save_deps_hash() {
-    if let Some(hash) = bundled_deps_fingerprint() {
-        let _ = std::fs::write(deps_hash_path(), hash);
+/// Inner implementation of `deps_up_to_date`, parameterised on `home` so
+/// tests can operate on a temp dir without touching `~/.laya`.
+fn deps_up_to_date_in(home: &Path) -> bool {
+    let Some(core_fp) = core_deps_fingerprint() else {
+        return false;
+    };
+    if !hash_matches(&home.join(".deps_hash"), &core_fp) {
+        return false;
     }
+    if let Some(ml_fp) = ml_deps_fingerprint() {
+        if !optional_set_current(
+            &ml_fp,
+            &home.join(".deps_hash_ml"),
+            &home.join(".deps_hash_ml_unsupported"),
+            &home.join(".deps_hash_ml_failed"),
+        ) {
+            return false;
+        }
+    }
+    if let Some(ocr_fp) = ocr_deps_fingerprint() {
+        if !optional_set_current(
+            &ocr_fp,
+            &home.join(".deps_hash_ocr"),
+            &home.join(".deps_hash_ocr_unsupported"),
+            &home.join(".deps_hash_ocr_failed"),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn deps_up_to_date() -> bool {
+    deps_up_to_date_in(&laya_home())
+}
+
+fn save_core_hash_in(home: &Path) {
+    if let Some(hash) = core_deps_fingerprint() {
+        let _ = std::fs::write(home.join(".deps_hash"), hash);
+    }
+}
+
+fn save_ml_hash_in(home: &Path) {
+    if let Some(hash) = ml_deps_fingerprint() {
+        let _ = std::fs::write(home.join(".deps_hash_ml"), &hash);
+        // Clear all failure state for this set.
+        let _ = std::fs::remove_file(home.join(".deps_hash_ml_unsupported"));
+        let _ = std::fs::remove_file(home.join(".deps_hash_ml_failed"));
+        let _ = std::fs::remove_file(home.join(".deps_hash_ml_retries"));
+    }
+}
+
+fn save_ocr_hash_in(home: &Path) {
+    if let Some(hash) = ocr_deps_fingerprint() {
+        let _ = std::fs::write(home.join(".deps_hash_ocr"), &hash);
+        let _ = std::fs::remove_file(home.join(".deps_hash_ocr_unsupported"));
+        let _ = std::fs::remove_file(home.join(".deps_hash_ocr_failed"));
+        let _ = std::fs::remove_file(home.join(".deps_hash_ocr_retries"));
+    }
+}
+
+fn save_core_hash() {
+    save_core_hash_in(&laya_home());
+}
+
+fn save_ml_hash() {
+    save_ml_hash_in(&laya_home());
+}
+
+fn save_ocr_hash() {
+    save_ocr_hash_in(&laya_home());
+}
+
+/// Check that every optional dependency set declared in `bundle-features.txt`
+/// has its requirements file present in the engine source directory.
+///
+/// Returns `None` when the manifest is absent (dev builds, or the bundle
+/// predates this check), or when all declared sets are present.
+/// Returns `Some(message)` listing every declared set whose requirements file
+/// is missing — indicating a packaging error rather than an intentional omission.
+///
+/// Parameterised on `engine_dir` so unit tests can supply a temp directory.
+pub fn check_bundle_integrity_in(engine_dir: &Path) -> Option<String> {
+    let manifest = engine_dir.join("bundle-features.txt");
+    let content = std::fs::read_to_string(&manifest).ok()?;
+    let mut errors: Vec<String> = Vec::new();
+    for line in content.lines() {
+        let feature = line.trim();
+        if feature.is_empty() {
+            continue;
+        }
+        let (req_path, lock_path) = match feature {
+            "ml" => (
+                engine_dir.join("requirements-ml.txt"),
+                engine_dir.join("requirements-ml.lock"),
+            ),
+            "ocr" => (
+                engine_dir.join("requirements-ocr.txt"),
+                engine_dir.join("requirements-ocr.lock"),
+            ),
+            // Unknown feature — skip silently; a future version of the manifest
+            // may add entries this binary does not know about.
+            _ => continue,
+        };
+        for (label, path) in [("requirements file", &req_path), ("lock file", &lock_path)] {
+            if !path.exists() {
+                errors.push(format!(
+                    "bundle declares '{}' but {} ({}) is missing",
+                    feature,
+                    label,
+                    path.display()
+                ));
+            }
+        }
+    }
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    }
+}
+
+pub fn check_bundle_integrity() -> Option<String> {
+    check_bundle_integrity_in(&engine_source_dir())
 }
 
 /// Simple string hash (not cryptographic — just for change detection).
@@ -906,10 +1218,16 @@ fn run_install_cmd<F: FnMut(&str)>(
 /// Install all requirements into the managed venv.
 ///
 /// 1. Core deps (required — fails the setup if these fail)
-/// 2. ML deps (optional — logs a warning but continues if unavailable)
+/// 2. OCR deps (optional — logs a warning but continues if unavailable)
+/// 3. ML deps (optional — logs a warning but continues if unavailable)
 ///
 /// Each set is installed from its lock file, falling back to the requirements
-/// file (see `install_locked_or_ranges`).
+/// file (see `install_locked_or_ranges`). Each set has its own fingerprint file;
+/// a stale or absent fingerprint causes `deps_up_to_date()` to return false,
+/// which triggers a full run of `install_requirements()` on the next launch.
+/// Optional sets that were previously skipped (hash absent) are retried each
+/// run; sets whose hash matches the current requirements are reinstalled cheaply
+/// (uv skips already-satisfied packages).
 ///
 /// Calls `on_line` for each line of pip output (for progress reporting).
 pub fn install_requirements<F: FnMut(&str)>(mut on_line: F) -> Result<(), String> {
@@ -925,6 +1243,48 @@ pub fn install_requirements<F: FnMut(&str)>(mut on_line: F) -> Result<(), String
         "pip-install-fallback.log",
         &mut on_line,
     )?;
+    save_core_hash();
+
+    // OCR dependencies (rapidocr, pypdfium2, opencv-python-headless) — optional.
+    // These may fail on platforms without compatible wheels.
+    let ocr_req = requirements_ocr_path();
+    if ocr_req.exists() {
+        let result = pip_install_locked_or_ranges(
+            &requirements_ocr_lock_path(),
+            &ocr_req,
+            "pip-install-ocr.log",
+            "pip-install-ocr-fallback.log",
+            &mut on_line,
+        );
+        match result {
+            Ok(_) => {
+                log::info!("OCR dependencies installed successfully");
+                // Success: write the success hash and remove any stale failure marker.
+                save_ocr_hash();
+            }
+            Err(e) => {
+                let unsupported = is_unsupported_platform_error(&e);
+                log::warn!(
+                    "OCR dependencies failed to install (non-fatal, unsupported={}): {}",
+                    unsupported,
+                    e
+                );
+                on_line(
+                    "Note: OCR packages unavailable on this platform — scanned PDF support disabled",
+                );
+                if let Some(fp) = ocr_deps_fingerprint() {
+                    handle_optional_failure_in(
+                        &laya_home(),
+                        &fp,
+                        unsupported,
+                        ".deps_hash_ocr_unsupported",
+                        ".deps_hash_ocr_failed",
+                        ".deps_hash_ocr_retries",
+                    );
+                }
+            }
+        }
+    }
 
     // ML dependencies (torch, sentence-transformers, onnxruntime) — optional.
     // These may fail on platforms without compatible wheels (e.g., macOS x86_64).
@@ -934,32 +1294,42 @@ pub fn install_requirements<F: FnMut(&str)>(mut on_line: F) -> Result<(), String
         // (~hundreds of MB) downloads with no output. Surface a hint so the
         // footer holds an explanatory message instead of looking frozen.
         on_line("Downloading large ML packages (torch, sentence-transformers) — this can take several minutes...");
-    }
-    let ml_result = if ml_req.exists() {
-        pip_install_locked_or_ranges(
+        let result = pip_install_locked_or_ranges(
             &requirements_ml_lock_path(),
             &ml_req,
             "pip-install-ml.log",
             "pip-install-ml-fallback.log",
             &mut on_line,
-        )
-    } else {
-        Ok(false)
-    };
-    match ml_result {
-        Ok(true) => {
-            log::info!("ML dependencies installed successfully");
-        }
-        Ok(false) => {
-            log::info!("No ML requirements file found — skipping");
-        }
-        Err(e) => {
-            log::warn!("ML dependencies failed to install (non-fatal): {}", e);
-            on_line("Note: ML packages unavailable on this platform — local embeddings disabled");
+        );
+        match result {
+            Ok(_) => {
+                log::info!("ML dependencies installed successfully");
+                save_ml_hash();
+            }
+            Err(e) => {
+                let unsupported = is_unsupported_platform_error(&e);
+                log::warn!(
+                    "ML dependencies failed to install (non-fatal, unsupported={}): {}",
+                    unsupported,
+                    e
+                );
+                on_line(
+                    "Note: ML packages unavailable on this platform — local embeddings disabled",
+                );
+                if let Some(fp) = ml_deps_fingerprint() {
+                    handle_optional_failure_in(
+                        &laya_home(),
+                        &fp,
+                        unsupported,
+                        ".deps_hash_ml_unsupported",
+                        ".deps_hash_ml_failed",
+                        ".deps_hash_ml_retries",
+                    );
+                }
+            }
         }
     }
 
-    save_deps_hash();
     Ok(())
 }
 
@@ -1400,6 +1770,319 @@ mod tests {
         assert_eq!(attempts.len(), 2);
     }
 
+    // ── deps_up_to_date_in orchestration tests ──────────────────────────────
+    //
+    // These tests write controlled hash files to a temp dir and exercise the
+    // real deps_up_to_date_in() logic.  They rely on the production fingerprint
+    // functions reading the actual repo requirements files, so they can only run
+    // in a dev checkout where those files exist.  If a fingerprint returns None
+    // (requirements file absent in an unusual checkout), the corresponding check
+    // is skipped by design.
+
+    fn write_hash(dir: &Path, name: &str, hash: &str) {
+        std::fs::write(dir.join(name), hash).unwrap();
+    }
+
+    /// OCR never attempted (no success hash, no failure marker) → stale →
+    /// installation is triggered.  This covers the first-ever launch scenario.
+    #[test]
+    fn ocr_never_attempted_triggers_install() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(_ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-orch-a-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Core and ML succeeded; OCR failed — hash file absent.
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ml", &ml_fp);
+
+        assert!(
+            !deps_up_to_date_in(&dir),
+            "OCR never attempted must make deps_up_to_date return false"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ML never attempted (no success hash, no failure marker) → stale →
+    /// installation is triggered.
+    #[test]
+    fn ml_never_attempted_triggers_install() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(_ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-orch-b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Core and OCR succeeded; ML failed — hash file absent.
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ocr", &ocr_fp);
+
+        assert!(
+            !deps_up_to_date_in(&dir),
+            "ML never attempted must make deps_up_to_date return false"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// OCR success + ML failure: OCR is recognised as current; overall state is
+    /// stale (ML drives it), so a next-launch retry will re-attempt ML without
+    /// OCR being considered stale itself.
+    #[test]
+    fn ocr_success_ml_failure_independent_state() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(_ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-orch-c-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ocr", &ocr_fp);
+        // ML never attempted (no hash, no failure marker).
+
+        // Overall: stale (ML not seen yet).
+        assert!(!deps_up_to_date_in(&dir));
+
+        // OCR hash on its own matches — OCR would not be retried if we could
+        // skip it.  Verify by checking OCR individually.
+        assert!(hash_matches(&dir.join(".deps_hash_ocr"), &ocr_fp));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ML success + OCR failure: inverse of Test C.
+    #[test]
+    fn ml_success_ocr_failure_independent_state() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(_ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-orch-d-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ml", &ml_fp);
+        // OCR never attempted.
+
+        assert!(!deps_up_to_date_in(&dir));
+        assert!(hash_matches(&dir.join(".deps_hash_ml"), &ml_fp));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// All optional installs succeed: subsequent launch skips all sets.
+    #[test]
+    fn all_succeed_subsequent_launch_skips_install() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-orch-e-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ml", &ml_fp);
+        write_hash(&dir, ".deps_hash_ocr", &ocr_fp);
+
+        assert!(
+            deps_up_to_date_in(&dir),
+            "all hashes current must make deps_up_to_date return true"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A stale hash (representing a changed lock file) invalidates only its own
+    /// set; the other set's current hash is unaffected.
+    #[test]
+    fn stale_hash_invalidates_only_its_own_set() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-orch-f-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // All current → up to date.
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ml", &ml_fp);
+        write_hash(&dir, ".deps_hash_ocr", &ocr_fp);
+        assert!(deps_up_to_date_in(&dir));
+
+        // Stale OCR hash (simulates a changed OCR lock) → stale overall.
+        write_hash(&dir, ".deps_hash_ocr", "stale_ocr");
+        assert!(!deps_up_to_date_in(&dir));
+        // ML and core still current.
+        assert!(hash_matches(&dir.join(".deps_hash_ml"), &ml_fp));
+        assert!(hash_matches(&dir.join(".deps_hash"), &core_fp));
+
+        // Restore OCR, stale ML → stale overall.
+        write_hash(&dir, ".deps_hash_ocr", &ocr_fp);
+        write_hash(&dir, ".deps_hash_ml", "stale_ml");
+        assert!(!deps_up_to_date_in(&dir));
+        assert!(hash_matches(&dir.join(".deps_hash_ocr"), &ocr_fp));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// OCR path helpers resolve relative to the engine source directory.
+    #[test]
+    fn ocr_path_helpers_resolve_under_engine_source() {
+        let base = engine_source_dir();
+        assert_eq!(requirements_ocr_path(), base.join("requirements-ocr.txt"));
+        assert_eq!(
+            requirements_ocr_lock_path(),
+            base.join("requirements-ocr.lock")
+        );
+    }
+
+    /// OCR requirements and lock are part of the dependency fingerprint, so a
+    /// change to either invalidates the stored hash and triggers reinstall.
+    #[test]
+    fn fingerprint_includes_ocr_files() {
+        let dir = std::env::temp_dir().join(format!("laya-fp-ocr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = dir.join("requirements.txt");
+        let ocr_lock = dir.join("requirements-ocr.lock");
+        std::fs::write(&core, "mcp>=1.0.0,<2\n").unwrap();
+        std::fs::write(&ocr_lock, "rapidocr==3.10.0\n").unwrap();
+        let optional = [ocr_lock.clone()];
+
+        let before = deps_fingerprint(&core, &optional).expect("readable");
+        std::fs::write(&ocr_lock, "rapidocr==3.11.0\n").unwrap();
+        assert_ne!(deps_fingerprint(&core, &optional), Some(before));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Core fingerprint covers only core files; changing an optional file does
+    /// not change the core hash (independent invalidation per set).
+    #[test]
+    fn core_fingerprint_excludes_optional_files() {
+        let dir = std::env::temp_dir().join(format!("laya-fp-core-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core_txt = dir.join("requirements.txt");
+        let core_lock = dir.join("requirements.lock");
+        let ocr_lock = dir.join("requirements-ocr.lock");
+        std::fs::write(&core_txt, "mcp>=1.0.0\n").unwrap();
+        std::fs::write(&core_lock, "mcp==1.26.0\n").unwrap();
+        std::fs::write(&ocr_lock, "rapidocr==3.10.0\n").unwrap();
+
+        // Core fingerprint: only core txt + core lock.
+        let fp_before = deps_fingerprint(&core_txt, &[core_lock.clone()]).unwrap();
+
+        // Changing the OCR lock must not affect the core fingerprint.
+        std::fs::write(&ocr_lock, "rapidocr==3.11.0\n").unwrap();
+        assert_eq!(
+            deps_fingerprint(&core_txt, &[core_lock.clone()]),
+            Some(fp_before),
+            "core fingerprint changed when OCR lock changed"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ML fingerprint includes the core lock so a core relock (which also
+    /// updates the ML lock via -c) invalidates the ML fingerprint.
+    #[test]
+    fn ml_fingerprint_includes_core_lock() {
+        let dir = std::env::temp_dir().join(format!("laya-fp-ml-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ml_txt = dir.join("requirements-ml.txt");
+        let ml_lock = dir.join("requirements-ml.lock");
+        let core_lock = dir.join("requirements.lock");
+        std::fs::write(&ml_txt, "torch>=2.0.0\n").unwrap();
+        std::fs::write(&ml_lock, "torch==2.5.0\n").unwrap();
+        std::fs::write(&core_lock, "mcp==1.26.0\n").unwrap();
+
+        let fp_before = deps_fingerprint(&ml_txt, &[ml_lock.clone(), core_lock.clone()]).unwrap();
+
+        std::fs::write(&core_lock, "mcp==1.30.0\n").unwrap();
+        assert_ne!(
+            deps_fingerprint(&ml_txt, &[ml_lock, core_lock]),
+            Some(fp_before),
+            "ML fingerprint did not change when core lock changed"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// OCR fingerprint includes the core lock (same rationale as ML).
+    #[test]
+    fn ocr_fingerprint_includes_core_lock() {
+        let dir = std::env::temp_dir().join(format!("laya-fp-ocr2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ocr_txt = dir.join("requirements-ocr.txt");
+        let ocr_lock = dir.join("requirements-ocr.lock");
+        let core_lock = dir.join("requirements.lock");
+        std::fs::write(&ocr_txt, "rapidocr>=3.10.0\n").unwrap();
+        std::fs::write(&ocr_lock, "rapidocr==3.10.0\n").unwrap();
+        std::fs::write(&core_lock, "mcp==1.26.0\n").unwrap();
+
+        let fp_before = deps_fingerprint(&ocr_txt, &[ocr_lock.clone(), core_lock.clone()]).unwrap();
+
+        std::fs::write(&core_lock, "mcp==1.30.0\n").unwrap();
+        assert_ne!(
+            deps_fingerprint(&ocr_txt, &[ocr_lock, core_lock]),
+            Some(fp_before),
+            "OCR fingerprint did not change when core lock changed"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A missing primary requirements file makes the fingerprint absent,
+    /// which causes deps_up_to_date() to report the set as stale.
+    #[test]
+    fn fingerprint_absent_when_requirements_file_missing() {
+        let dir = std::env::temp_dir().join(format!("laya-fp-miss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let absent = dir.join("requirements-ocr.txt");
+        let lock = dir.join("requirements.lock");
+        std::fs::write(&lock, "mcp==1.26.0\n").unwrap();
+
+        assert_eq!(
+            deps_fingerprint(&absent, &[lock]),
+            None,
+            "fingerprint should be None when primary file is absent"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A relock changes installed versions without touching requirements.txt,
     /// so it must invalidate the stored hash and trigger a reinstall.
     #[test]
@@ -1622,5 +2305,557 @@ INFO:     Waiting for child process\n";
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    // ── Failure-marker, retry and bundle-integrity tests ─────────────────
+
+    // Write a cooldown-format failure marker (fp + past timestamp).
+    fn write_cooldown_marker(dir: &std::path::Path, name: &str, fp: &str, age_secs: u64) {
+        let ts = now_secs().saturating_sub(age_secs);
+        std::fs::write(dir.join(name), format!("{fp} {ts}")).unwrap();
+    }
+
+    fn write_full_bundle(dir: &std::path::Path, feature: &str) {
+        let prefix = format!("requirements-{feature}");
+        std::fs::write(dir.join(format!("{prefix}.txt")), "pkg>=1.0\n").unwrap();
+        std::fs::write(dir.join(format!("{prefix}.lock")), "pkg==1.0.0\n").unwrap();
+    }
+
+    // ── Error classification ──────────────────────────────────────────────
+
+    /// Only explicit "no matching wheel" messages are classified as unsupported.
+    /// Generic solver errors (which can arise from transient network issues) are
+    /// intentionally NOT matched.
+    #[test]
+    fn error_classification_conservative() {
+        for msg in [
+            "package doesn't have a matching wheel for this platform",
+            "package does not have a matching wheel",
+        ] {
+            assert!(
+                is_unsupported_platform_error(msg),
+                "should classify as unsupported: {msg}"
+            );
+        }
+        for msg in [
+            "error: No solution found when resolving dependencies",
+            "ERROR: Could not find a version that satisfies the requirement torch==2.3.1",
+            "No matching distribution found for torch==2.3.1",
+            "error: Request error: Connection timed out",
+            "Network error: temporary DNS failure",
+            "Disk full",
+            "pip install failed (exit code 1).",
+        ] {
+            assert!(
+                !is_unsupported_platform_error(msg),
+                "should NOT classify as unsupported: {msg}"
+            );
+        }
+    }
+
+    // ── Unsupported-platform semantics ────────────────────────────────────
+
+    /// Unsupported error writes the _unsupported marker immediately and
+    /// suppresses all further install attempts for the current requirements.
+    #[test]
+    fn unsupported_ocr_suppresses_on_first_failure() {
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-unsup-ocr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ml", &ml_fp);
+
+        handle_optional_failure_in(
+            &dir,
+            &ocr_fp,
+            true,
+            ".deps_hash_ocr_unsupported",
+            ".deps_hash_ocr_failed",
+            ".deps_hash_ocr_retries",
+        );
+
+        assert!(
+            dir.join(".deps_hash_ocr_unsupported").exists(),
+            "unsupported marker must be written"
+        );
+        assert!(
+            !dir.join(".deps_hash_ocr_failed").exists(),
+            "no cooldown marker for unsupported"
+        );
+        assert!(
+            !dir.join(".deps_hash_ocr_retries").exists(),
+            "no retry counter for unsupported"
+        );
+        assert!(deps_up_to_date_in(&dir), "startup must not be blocked");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Unsupported ML error immediately suppresses without touching OCR state.
+    #[test]
+    fn unsupported_ml_suppresses_on_first_failure() {
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-unsup-ml-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ocr", &ocr_fp);
+
+        handle_optional_failure_in(
+            &dir,
+            &ml_fp,
+            true,
+            ".deps_hash_ml_unsupported",
+            ".deps_hash_ml_failed",
+            ".deps_hash_ml_retries",
+        );
+
+        assert!(dir.join(".deps_hash_ml_unsupported").exists());
+        assert!(deps_up_to_date_in(&dir));
+        assert!(hash_matches(&dir.join(".deps_hash_ocr"), &ocr_fp));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Requirements change invalidates the unsupported marker — the set is
+    /// retried when new requirements are deployed (e.g., new wheels released).
+    #[test]
+    fn requirements_change_invalidates_unsupported_marker() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        if ocr_deps_fingerprint().is_none() {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("laya-unsup-stale-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ml", &ml_fp);
+        write_hash(&dir, ".deps_hash_ocr_unsupported", "old_fingerprint_hash");
+
+        assert!(
+            !deps_up_to_date_in(&dir),
+            "stale unsupported marker must trigger re-attempt"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ── Core startup not blocked when optional set is in any failed state ─
+
+    /// Core starts even when OCR has an unsupported marker.
+    #[test]
+    fn core_ready_when_ocr_unsupported() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-ready-ocr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ml", &ml_fp);
+        write_hash(&dir, ".deps_hash_ocr_unsupported", &ocr_fp);
+
+        assert!(
+            deps_up_to_date_in(&dir),
+            "unsupported OCR must not block startup"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Core starts even when ML is in a cooldown window.
+    #[test]
+    fn core_ready_when_ml_in_cooldown() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-mlcool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ocr", &ocr_fp);
+        // Cooldown marker 1 hour old — still within the 24h window.
+        write_cooldown_marker(&dir, ".deps_hash_ml_failed", &ml_fp, 3600);
+
+        assert!(deps_up_to_date_in(&dir), "cooldown must suppress startup");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ── Transient failure / cooldown semantics ────────────────────────────
+
+    /// A transient failure below MAX_OPTIONAL_RETRIES writes no marker and
+    /// leaves the set eligible for another attempt on the next launch.
+    #[test]
+    fn transient_ocr_failure_allows_retry_below_threshold() {
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-retry-ocr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ml", &ml_fp);
+
+        handle_optional_failure_in(
+            &dir,
+            &ocr_fp,
+            false,
+            ".deps_hash_ocr_unsupported",
+            ".deps_hash_ocr_failed",
+            ".deps_hash_ocr_retries",
+        );
+
+        assert!(
+            !dir.join(".deps_hash_ocr_unsupported").exists(),
+            "no unsupported marker"
+        );
+        assert!(
+            !dir.join(".deps_hash_ocr_failed").exists(),
+            "no cooldown marker yet"
+        );
+        assert!(
+            dir.join(".deps_hash_ocr_retries").exists(),
+            "counter written"
+        );
+        assert!(!deps_up_to_date_in(&dir), "set must still be retried");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Transient ML failure below threshold → eligible for retry.
+    #[test]
+    fn transient_ml_failure_allows_retry_below_threshold() {
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-retry-ml-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ocr", &ocr_fp);
+
+        handle_optional_failure_in(
+            &dir,
+            &ml_fp,
+            false,
+            ".deps_hash_ml_unsupported",
+            ".deps_hash_ml_failed",
+            ".deps_hash_ml_retries",
+        );
+
+        assert!(!dir.join(".deps_hash_ml_failed").exists());
+        assert!(!deps_up_to_date_in(&dir), "set must still be retried");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// After MAX_OPTIONAL_RETRIES transient failures the cooldown marker is
+    /// written (not the unsupported marker) and startup is suppressed during the
+    /// cooldown window.
+    #[test]
+    fn transient_failure_enters_cooldown_after_max_retries() {
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-maxretry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ml", &ml_fp);
+
+        for _ in 0..MAX_OPTIONAL_RETRIES {
+            handle_optional_failure_in(
+                &dir,
+                &ocr_fp,
+                false,
+                ".deps_hash_ocr_unsupported",
+                ".deps_hash_ocr_failed",
+                ".deps_hash_ocr_retries",
+            );
+        }
+
+        assert!(
+            dir.join(".deps_hash_ocr_failed").exists(),
+            "cooldown marker must be written after max retries"
+        );
+        assert!(
+            !dir.join(".deps_hash_ocr_unsupported").exists(),
+            "unsupported marker must NOT be written for transient exhaustion"
+        );
+        assert!(
+            !dir.join(".deps_hash_ocr_retries").exists(),
+            "retry counter removed"
+        );
+        assert!(deps_up_to_date_in(&dir), "cooldown must suppress startup");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// After the cooldown window expires the set becomes eligible for retry again.
+    /// Uses `optional_set_current_at` with an injected clock to test without
+    /// waiting 24 hours.
+    #[test]
+    fn transient_failure_eventually_retryable_after_cooldown() {
+        let fp = "test_fingerprint_abc123";
+        let success = std::env::temp_dir().join(format!("laya-cool-s-{}", std::process::id()));
+        let unsupported = std::env::temp_dir().join(format!("laya-cool-u-{}", std::process::id()));
+        let failed = std::env::temp_dir().join(format!("laya-cool-f-{}", std::process::id()));
+
+        // Expired cooldown: timestamp 25 hours in the past.
+        let expired_ts = now_secs().saturating_sub(RETRY_COOLDOWN_SECS + 3600);
+        std::fs::write(&failed, format!("{fp} {expired_ts}")).unwrap();
+
+        assert!(
+            !optional_set_current_at(fp, &success, &unsupported, &failed, now_secs()),
+            "expired cooldown must allow retry"
+        );
+
+        // Active cooldown: timestamp just written.
+        let fresh_ts = now_secs();
+        std::fs::write(&failed, format!("{fp} {fresh_ts}")).unwrap();
+        assert!(
+            optional_set_current_at(fp, &success, &unsupported, &failed, now_secs()),
+            "active cooldown must suppress"
+        );
+
+        std::fs::remove_file(&failed).ok();
+    }
+
+    /// A successful install clears all failure state: unsupported marker,
+    /// cooldown marker, and retry counter.
+    #[test]
+    fn success_clears_all_failure_state() {
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-clear-all-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash_ml_unsupported", &ml_fp);
+        write_cooldown_marker(&dir, ".deps_hash_ml_failed", &ml_fp, 0);
+        std::fs::write(dir.join(".deps_hash_ml_retries"), format!("{ml_fp} 2")).unwrap();
+
+        save_ml_hash_in(&dir);
+
+        assert!(hash_matches(&dir.join(".deps_hash_ml"), &ml_fp));
+        assert!(!dir.join(".deps_hash_ml_unsupported").exists());
+        assert!(!dir.join(".deps_hash_ml_failed").exists());
+        assert!(!dir.join(".deps_hash_ml_retries").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A successful OCR install while ML is unsupported: OCR success hash is
+    /// intact and startup is not blocked.
+    #[test]
+    fn successful_set_not_reinstalled_because_other_set_failed() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-indep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ocr", &ocr_fp);
+        handle_optional_failure_in(
+            &dir,
+            &ml_fp,
+            true,
+            ".deps_hash_ml_unsupported",
+            ".deps_hash_ml_failed",
+            ".deps_hash_ml_retries",
+        );
+
+        assert!(deps_up_to_date_in(&dir));
+        assert!(hash_matches(&dir.join(".deps_hash_ocr"), &ocr_fp));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Requirements change invalidates a cooldown marker too — fresh requirements
+    /// get a clean attempt regardless of whether the previous lock had a cooldown.
+    #[test]
+    fn requirements_change_invalidates_cooldown_marker() {
+        let Some(core_fp) = core_deps_fingerprint() else {
+            return;
+        };
+        let Some(ml_fp) = ml_deps_fingerprint() else {
+            return;
+        };
+        let Some(ocr_fp) = ocr_deps_fingerprint() else {
+            return;
+        };
+
+        let dir = std::env::temp_dir().join(format!("laya-reqs-chg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_hash(&dir, ".deps_hash", &core_fp);
+        write_hash(&dir, ".deps_hash_ml", &ml_fp);
+        // Cooldown marker from OLD requirements (fingerprint mismatch).
+        std::fs::write(
+            dir.join(".deps_hash_ocr_failed"),
+            format!("old_fp {}", now_secs()),
+        )
+        .unwrap();
+
+        assert!(
+            !deps_up_to_date_in(&dir),
+            "stale cooldown marker must allow retry after requirements change"
+        );
+
+        write_hash(&dir, ".deps_hash_ocr", &ocr_fp);
+        let _ = std::fs::remove_file(dir.join(".deps_hash_ocr_failed"));
+        assert!(deps_up_to_date_in(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // ── Bundle integrity tests ────────────────────────────────────────────
+
+    /// No bundle-features.txt (dev build or pre-manifest bundle) → no error.
+    #[test]
+    fn bundle_integrity_absent_manifest_returns_none() {
+        let dir = std::env::temp_dir().join(format!("laya-bundle-absent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(check_bundle_integrity_in(&dir), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Manifest declares ml and ocr with all four files present → no error.
+    #[test]
+    fn bundle_integrity_declared_sets_present_returns_none() {
+        let dir = std::env::temp_dir().join(format!("laya-bundle-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bundle-features.txt"), "ml\nocr\n").unwrap();
+        write_full_bundle(&dir, "ml");
+        write_full_bundle(&dir, "ocr");
+
+        assert_eq!(check_bundle_integrity_in(&dir), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Manifest declares OCR, requirements file missing → packaging error.
+    #[test]
+    fn bundle_integrity_ocr_requirements_missing() {
+        let dir = std::env::temp_dir().join(format!("laya-bundle-req-miss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bundle-features.txt"), "ocr\n").unwrap();
+        std::fs::write(dir.join("requirements-ocr.lock"), "pkg==1.0.0\n").unwrap();
+
+        let err = check_bundle_integrity_in(&dir).expect("should report error");
+        assert!(err.contains("ocr"), "error must name the feature: {err}");
+        assert!(
+            err.contains("requirements file"),
+            "error must name what is missing: {err}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Manifest declares OCR, lock file missing → packaging error.
+    #[test]
+    fn bundle_integrity_ocr_lock_missing() {
+        let dir =
+            std::env::temp_dir().join(format!("laya-bundle-lock-miss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bundle-features.txt"), "ocr\n").unwrap();
+        std::fs::write(dir.join("requirements-ocr.txt"), "rapidocr>=3.10\n").unwrap();
+
+        let err = check_bundle_integrity_in(&dir).expect("should report error");
+        assert!(err.contains("ocr"), "error must name the feature: {err}");
+        assert!(
+            err.contains("lock file"),
+            "error must distinguish lock from requirements: {err}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Manifest declares ML with files missing → error names ml.
+    #[test]
+    fn bundle_integrity_ml_files_missing() {
+        let dir = std::env::temp_dir().join(format!("laya-bundle-ml-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bundle-features.txt"), "ml\nocr\n").unwrap();
+        write_full_bundle(&dir, "ocr");
+
+        let err = check_bundle_integrity_in(&dir).expect("should report error");
+        assert!(err.contains("ml"), "error must name ml: {err}");
+        assert!(!err.contains("ocr"), "present set must not appear: {err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Unknown feature names in the manifest are silently skipped.
+    #[test]
+    fn bundle_integrity_unknown_feature_skipped() {
+        let dir = std::env::temp_dir().join(format!("laya-bundle-unknown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bundle-features.txt"), "future_feature\nocr\n").unwrap();
+        write_full_bundle(&dir, "ocr");
+
+        assert_eq!(check_bundle_integrity_in(&dir), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Bundle-integrity errors surface through the same path check_environment()
+    /// uses: check_bundle_integrity_in parameterised on the engine dir.
+    #[test]
+    fn bundle_error_surfaces_through_env_status_path() {
+        let dir = std::env::temp_dir().join(format!("laya-status-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bundle-features.txt"), "ocr\n").unwrap();
+
+        let err = check_bundle_integrity_in(&dir);
+        assert!(
+            err.is_some(),
+            "check_bundle_integrity_in must report the packaging error"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

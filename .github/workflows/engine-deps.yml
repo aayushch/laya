@@ -59,12 +59,12 @@ jobs:
         # regenerated lock without changing what gets installed.
         run: |
           pins() { grep -E '^[A-Za-z0-9_.-]+==' "$1" | sed -E 's/ *\\$//'; }
-          for f in requirements.lock requirements-ml.lock requirements-dev.lock; do
+          for f in requirements.lock requirements-ml.lock requirements-ocr.lock requirements-dev.lock; do
             pins "engine/$f" > "/tmp/$f.committed"
           done
           scripts/lock-deps.sh
           status=0
-          for f in requirements.lock requirements-ml.lock requirements-dev.lock; do
+          for f in requirements.lock requirements-ml.lock requirements-ocr.lock requirements-dev.lock; do
             if ! diff -u "/tmp/$f.committed" <(pins "engine/$f"); then
               echo "::error file=engine/$f::$f is out of date. Run scripts/lock-deps.sh and commit the result."
               status=1

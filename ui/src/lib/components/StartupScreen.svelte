@@ -8,6 +8,7 @@
 		setupSteps,
 		setupError,
 		setupComplete,
+		bundleWarning,
 		checkEnvironment,
 		runSetup,
 		type SetupStep,
@@ -185,6 +186,9 @@
 		/>
 		{#if $engineAuthError}
 			<p class="mt-4 max-w-sm text-center text-xs text-red-400 break-words">{$engineAuthError}</p>
+		{/if}
+		{#if $bundleWarning}
+			<p class="mt-4 max-w-sm text-center text-xs text-yellow-400 break-words">Bundle warning: {$bundleWarning}</p>
 		{/if}
 
 	{/if}
